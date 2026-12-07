@@ -4,11 +4,14 @@ import cv2
 
 from ultralytics import YOLO
 import logging  # Import the logging module
+import math
 from pythonosc import udp_client
 import time
 
+DEFAULT_LOST_TRACK_GRACE = 0.5
+
 #def process_file(file, number, verbose):
-def process_file():
+def process_file(include_people=False, port=8000, lost_track_grace=DEFAULT_LOST_TRACK_GRACE):
     #print(f"Processing file: {file}")
 
     # Print the number with its default value if not provided
@@ -22,7 +25,6 @@ def process_file():
 
     # Create an OSC client
     ip_address = "127.0.0.1"  # The IP address of the OSC server
-    port = 8000  # The port the OSC server is listening on
     client = udp_client.SimpleUDPClient(ip_address, port)
 
     #client.send_message("/object/created", [0, 0.1, 1.0])
@@ -30,20 +32,24 @@ def process_file():
     #client.send_message("/object/movement", [0, 0.7,0.6])
     #time.sleep(1)
     #client.send_message("/object/deleted", [0])
-    processVideo(client)
+    processVideo(client, include_people=include_people, lost_track_grace=lost_track_grace)
 
-def processVideo(client):
+def processVideo(client, include_people=False, lost_track_grace=DEFAULT_LOST_TRACK_GRACE):
     # Suppress YOLOv8 info-level logs by setting the logging level to WARNING
     logging.getLogger("ultralytics").setLevel(logging.WARNING)
 
     # Load the YOLOv11 model
     # This will download the model from the internet
     model = YOLO("yolo11n.pt")
+    classes = None
+    if not include_people:
+        classes = [class_id for class_id, name in model.names.items() if name != "person"]
 
     # Start the camera capture
     cap = cv2.VideoCapture(0)
 
-    previous_object_ids = set()
+    active_ids = set()
+    stop_deadlines = {}
 
     # Loop through the video frames
     while cap.isOpened():
@@ -58,67 +64,41 @@ def processVideo(client):
             # documentation: https://docs.ultralytics.com/modes/predict/#inference-arguments
             # conf - Sets the minimum confidence threshold for detections.
             # https://docs.ultralytics.com/reference/engine/model/#ultralytics.engine.model.Model.track
-            results = model.track(frame, persist=True, conf=0.5, tracker="bytetrack.yaml")
+            results = model.track(
+                frame, persist=True, conf=0.5, tracker="bytetrack.yaml", classes=classes
+            )
 
-            #Results is a list which would correspond to multiple frames, if multiple frames were passed to track
-            #In this case it will have only one element
-            if results[0].boxes.id is not None:
-                # results might give results for multiple frames, we only have one so it is in index 0
-                # Get the bounding box coordinates (x1, y1, x2, y2)
-                boxes_xyxy = results[0].boxes.xyxy.cpu().numpy().tolist()
-                boxes_ids =  results[0].boxes.id.cpu().numpy().tolist() #results[0].boxes.id.cpu().numpy().tolist() if results[0].boxes.id is not None else [] 
-
-                # Get the current object IDs from the results
-                current_object_ids = set(boxes_ids)
-                 # Find new objects that appeared
-                new_objects = current_object_ids - previous_object_ids
-                # Find objects that disappeared
-                disappeared_objects = previous_object_ids - current_object_ids
-
-                if len(boxes_ids) != len(boxes_xyxy):
-                    print("len(boxes_ids) != len(boxes_xyxy): {len(boxes_ids)} {len(boxes_xyxy)}")
-
-                def getCenter(box):
-                    x1, y1, x2, y2 = box
-                    center_x = (x1 + x2) / 2
-                    center_y = (y1 + y2) / 2
-                    return (center_x / frame_width, center_y / frame_height)
-                
-                centerPositions = map(getCenter, boxes_xyxy)
-                
-                 #if new_objects:
-                #    print(f"New objects appeared: {new_objects}")
-                #if disappeared_objects:
-                #    print(f"Objects disappeared: {disappeared_objects}")
-
-                #new_objects is subset of current_object_ids so can test here
-                for center, id in zip(centerPositions, boxes_ids):
-                    x,y = center
-                    if id in new_objects:
-                        client.send_message("/object/created", [int(id), float(x), float(y)])
-                        print(f"/object/created {[int(id), float(x), float(y)]}")
-                    else:
-                        client.send_message("/object/movement", [int(id), float(x), float(y)])
-                        #print(f"Object moving: { [id, x, y]}")
-
-                for id in disappeared_objects:
-                    client.send_message("/object/deleted", int(id))
-                    print(f"/object/deleted { [id]}")
+            boxes = results[0].boxes
+            if boxes.id is None:
+                detections = {}
             else:
-                #No objects were detected in this frame therefore we will send message asking them to be deleted.
-                #print("no objects on this frame")
-                current_object_ids = set()
-                #if previous_object_ids:
-                #    print(f"Objects disappeared: {disappeared_objects}")
-                for id in previous_object_ids:
-                    client.send_message("/object/deleted", int(id))
-                    print(f"/object/deleted (no objects this frame) { [id]}")
-            
-            if previous_object_ids != current_object_ids:
-                print(f"Objects have changed: {current_object_ids}")
+                boxes_ids = boxes.id.cpu().numpy().tolist()
+                boxes_xyxy = boxes.xyxy.cpu().numpy().tolist()
+                if len(boxes_ids) != len(boxes_xyxy):
+                    print(f"Got {len(boxes_ids)} track IDs for {len(boxes_xyxy)} boxes")
+                detections = {int(track_id): box for track_id, box in zip(boxes_ids, boxes_xyxy)}
 
-            #Set the current objects to the previous objects variable for comparison in the next iteration
-            previous_object_ids = current_object_ids
+            now = time.monotonic()
+            for track_id in active_ids - detections.keys():
+                stop_deadlines.setdefault(track_id, now + lost_track_grace)
+
+            for track_id, deadline in list(stop_deadlines.items()):
+                if now >= deadline:
+                    client.send_message("/object/deleted", track_id)
+                    print(f"/object/deleted {[track_id]}")
+                    active_ids.remove(track_id)
+                    del stop_deadlines[track_id]
+
+            for track_id, (x1, y1, x2, y2) in detections.items():
+                stop_deadlines.pop(track_id, None)
+                x = (x1 + x2) / (2 * frame_width)
+                y = (y1 + y2) / (2 * frame_height)
+                if track_id in active_ids:
+                    client.send_message("/object/movement", [track_id, x, y])
+                else:
+                    client.send_message("/object/created", [track_id, x, y])
+                    print(f"/object/created {[track_id, x, y]}")
+                    active_ids.add(track_id)
 
             # Visualize the results on the frame
             annotated_frame = results[0].plot()
@@ -133,27 +113,30 @@ def processVideo(client):
             # Break the loop if the end of the video is reached
             break
 
+    for track_id in sorted(active_ids):
+        client.send_message("/object/deleted", track_id)
+        print(f"/object/deleted {[track_id]}")
+
     # Release the video capture object and close the display window
     cap.release()
     cv2.destroyAllWindows()
 
 def main():
-    #parser = argparse.ArgumentParser(description="MyTool File Processor Utility")
-
-    # Required argument: main file
-    #parser.add_argument("file", type=str, help="Path to the main file to be processed")
-
-    # Optional argument: number with a default value
-    #parser.add_argument("--number", type=int, default=1, help="An integer number to use during processing (default: 1)")
-
-    # Boolean flag: verbose with default set to False
-    #parser.add_argument("--verbose", action="store_true", help="Enable verbose output (default: False)")
-
-    # Parse the arguments
-    #args = parser.parse_args()
-
-    # Execute the main function
-    process_file()
+    parser = argparse.ArgumentParser(description="Track objects and send OSC messages.")
+    parser.add_argument(
+        "--include-people", action="store_true", help="Track people as well as other objects."
+    )
+    parser.add_argument("--port", type=int, default=8000, help="OSC destination UDP port (default: 8000).")
+    parser.add_argument(
+        "--lost-track-grace", type=float, default=DEFAULT_LOST_TRACK_GRACE, metavar="SECONDS",
+        help="Seconds to wait before deleting a missing track (default: %(default)s).",
+    )
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if not math.isfinite(args.lost_track_grace) or args.lost_track_grace < 0:
+        parser.error("--lost-track-grace must be a finite, non-negative number of seconds")
+    process_file(include_people=args.include_people, port=args.port, lost_track_grace=args.lost_track_grace)
 
 if __name__ == "__main__":
     main()

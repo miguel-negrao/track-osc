@@ -37,6 +37,40 @@ uv run --extra dev build-exe
 
 The executable will be `dist/track-osc` or `dist/track-osc.exe`
 
+## Track people
+
+People are excluded from tracking by default. To track them alongside other objects, run the app with `--include-people`.
+
+With uv:
+
+```sh
+uv run track-osc --include-people
+```
+
+With the Windows executable:
+
+```powershell
+.\dist\track-osc.exe --include-people
+```
+
+## OSC destination port
+
+The tracker sends OSC messages to `127.0.0.1:8000` by default. Use `--port` to match the UDP port your OSC receiver listens on.
+
+```sh
+uv run track-osc --port 9000
+```
+
+The executable accepts the same flag, for example `.\dist\track-osc.exe --port 9000` on Windows.
+
+## Lost-track grace period
+
+The tracker waits 0.5 seconds before sending `/object/deleted` for a missing track. Use `--lost-track-grace` to change the wait in seconds. Set it to `0` to delete on the first frame where the track is missing.
+
+```sh
+uv run track-osc --lost-track-grace 0.75
+```
+
 ## Test tool (OSC client)
 
 There is a simple OSC test client that simulates one object moving in a square.

@@ -3,3 +3,4 @@ track_osc/__pycache__
 dist
 build
 *.pt
+/track-osc.spec
